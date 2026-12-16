@@ -1,269 +1,330 @@
+#!/usr/bin/env python3
 """
 PURPOSE:
-To filter fasta files by length and by duplicate sequences.
+Filter fasta files by removing same-species duplicate sequences and genes of
+spurious length.
 
-INPUT:
-	-fasta input one fasta file
-	-dir Directory with all fasta files - looks for .fa or .fasta
-	-bp number (integer) of basepairs or amino acid sequences. Below this number and gene is skipped.
-		default is 3x standard deviations shorter than mean of sequence length
-	-stdv number (integer) of std deviations from mean length that you want to remove genes. Above and below this length gene is removed
+Duplicates are only removed within one species (species is inferred from the
+gene ID, see SPECIES_PATTERNS). Within a species, the script removes:
+  - repeated gene IDs (first copy kept)
+  - identical sequences (first gene kept)
+  - partial duplicates: sequences contained in a longer sequence (longest kept)
+Sequences are compared ignoring case, whitespace and a trailing stop '*'.
+After duplicates are removed, genes are filtered by length.
+
+INPUT (one of):
+	-fasta <file>        one fasta file
+	-dir <directory>     all files ending in .fa or .fasta in this directory
 
 OPTIONAL:
-	-save output file name
-	
+	-bp <int>            remove genes shorter than this length (no upper cutoff)
+	-stdv <number>       remove genes more than this many standard deviations
+	                     shorter or longer than the mean length (default 3).
+	                     Used when -bp is not given.
+	-save <file>         output file name (only with -fasta)
+	-species-map <tsv>   extra species rules: <python regex on gene ID><TAB><species>,
+	                     one per line ('#' comments allowed). Checked before the
+	                     built-in rules, so they can add or override species.
+	-list-species        print how each gene ID was assigned to a species, then exit.
+	                     Use this to check the grouping before filtering.
+
 OUTPUT:
-	output filtered fasta file 
-
+	<fasta>_filter.fa           filtered fasta (written to the current directory)
+	filtered_count_matrix.txt   post-filter gene count per species for each fasta
+	filter_report.tsv           every removed gene and why
 """
-import sys, os
-import pandas as pd
-import numpy as np
-import timeit
-import Bio
+import os
+import re
+import statistics
+import sys
+import time
+from collections import defaultdict
 
-start = timeit.default_timer()
+# (regex on gene ID, species label). Order matters: first match wins.
+SPECIES_PATTERNS = [
+    (r"^Emon_", "Ensete_ventricosum"),          # augustus/maker/snap = same species
+    (r"^Pavir\.", "Panicum_virgatum"),
+    (r"^Seita\.", "Setaria_italica"),
+    (r"^Sevir\.", "Setaria_viridis"),
+    (r"^Sobic\.", "Sorghum_bicolor"),
+    (r"^GSMUA_", "Musa_acuminata"),
+    (r"^Bradi", "Brachypodium_distachyon"),
+    (r"^Brast", "Brachypodium_stacei"),
+    (r"^Brasy", "Brachypodium_sylvaticum"),
+    (r"^LOC_Os", "Oryza_sativa"),
+    (r"^Zm", "Zea_mays"),
+    (r"^Zosma", "Zostera_marina"),
+    (r"^Spipo", "Spirodela_polyrhiza"),
+    (r"^Aco\d", "Ananas_comosus"),
+    (r"^Acamev", "Acamev"),
+    (r"^evm_\d+\.model\.AmTr", "Amborella_trichopoda"),
+    (r"^p\d+\.\d+_sc", "p5_sc"),
+    (r"^AH\d", "Amaranthus_hypochondriacus"),
+    (r"^AT[1-5CM]G\d", "Arabidopsis_thaliana"),
+    (r"^Aoff_", "Asparagus_officinalis"),
+    (r"^Apos_", "Apostasia_shenzhenica"),
+    (r"^Aqcoe", "Aquilegia_coerulea"),
+    (r"^Azfi_", "Azolla_filiculoides"),
+    (r"^Bol\d", "Brassica_oleracea"),
+    (r"^Brara\.", "Brassica_rapa"),
+    (r"^Cucsa\.", "Cucumis_sativus"),
+    (r"^DCAR_", "Daucus_carota"),
+    (r"^Dcat_", "Dendrobium_catenatum"),
+    (r"^Eucgr\.", "Eucalyptus_grandis"),
+    (r"^Gorai\.", "Gossypium_raimondii"),
+    (r"^Kaladp", "Kalanchoe_fedtschenkoi"),
+    (r"^MA_\d", "Picea_abies"),
+    (r"^Mapoly", "Marchantia_polymorpha"),
+    (r"^Medtr", "Medicago_truncatula"),
+    (r"^Migut\.", "Mimulus_guttatus"),
+    (r"^Oropetium_", "Oropetium_thomaeum"),
+    (r"^PGSC\d", "Solanum_tuberosum"),
+    (r"^Pequ_", "Phalaenopsis_equestris"),
+    (r"^PhHAL\.", "Panicum_hallii"),
+    (r"^Phvul\.", "Phaseolus_vulgaris"),
+    (r"^Potri\.", "Populus_trichocarpa"),
+    (r"^Pp3c", "Physcomitrium_patens"),
+    (r"^Sacu_", "Salvinia_cucullata"),
+    (r"^Sphfalx", "Sphagnum_fallax"),
+    (r"^Thecc", "Theobroma_cacao"),
+    (r"^gene\d+-v\d", "Fragaria_vesca"),          # v1.0 and v2.0.a2 hybrid = same species
+    (r"^\d+\.m\d+", "Ricinus_communis"),          # TIGR castor bean IDs, e.g. 29568.m000289
+    (r"^B[A-Z]{2}\d+\.\d+_CoLAC", "Coffea_GenBank_CoLAC"),
+    (r"^[XN]P_\d", "RefSeq_unspecified"),          # species not encoded in RefSeq accession
+    (r"^\d+$", "numeric_id_unspecified"),          # bare numeric IDs (e.g. JGI protein IDs)
+]
 
-# default parameters
-
-startdir="none"
-fa_file="none"
-bp="stddev"
-STDEV=''
-
-for i in range (1,len(sys.argv),2):
-
-  if sys.argv[i] == '-dir':         #directory with promoter fastas for positive clusters
-    startdir = sys.argv[i+1]
-  if sys.argv[i] == '-fasta':         #fasta file for positive cluster (if just one)
-    fa_file = sys.argv[i+1]
-    SAVE = str(fa_file)+"_filter.fa"
-  if sys.argv[i] ==  '-bp':
-    bp = sys.argv[i+1]
-  if sys.argv[i] == '-stdv':
-    STDEV= int(sys.argv[i+1])
-  if sys.argv[i] == '-save':         #output name
-    SAVE = sys.argv[i+1]
-
-## functions
-
-# remove unwanted characters in gene names
-def remove_char(string):
-	string = string.strip()
-	while '"' in string:
-		string = string.replace('"',"")
-	while ':' in string:
-		string = string.replace(':',"")
-	while '(' in string:
-		string = string.replace('(',"")
-	while ')' in string:
-		string = string.replace(')',"")
-	while ',' in string:
-		string = string.replace(',',"")
-	while '  ' in string:
-		string = string.replace('  '," ")
-		string = string.replace(' ',"_")
-	while '=' in string:
-		string = string.replace('=','')
-	return string
-
-## read in fasta function
-def read_fasta(fasta, D, charlist):
-	from Bio import SeqIO
-	from Bio.Seq import Seq
-	from scipy import stats
-  
-	#Open fasta files
-	f = open(fasta, 'r')
-	#get sequence and length of sequence for each gene
-	for seq_record in SeqIO.parse(f, 'fasta'): ###finding kmers in the fasta file
-		#num_pos += 1
-		gene = seq_record.id #gene ID
-		gene= remove_char(gene)
-		if gene.startswith("Aco"):
-			first_chars = gene[0:4]
-		else:
-			first_chars = gene[0:5]
-		#genes.append(gene) # append all genes to list
-		#print(genes)
-		seq = str(seq_record.seq) # get sequence in fasta
-		length= len(seq_record.seq)
-		D[gene]= [seq, length]
-		if first_chars not in charlist:
-			charlist.append(first_chars)
-	
-	f.close()
-	return D, charlist
-
-## get standard deviation function
-def get_std(D, z):
-	from scipy import stats
-	data = list(D.values())
-	data2= [item[1] for item in data]
-	x_array = np.array(data2)
-	#print(x_array)
-	std= stats.tstd(x_array)
-	print('stdev of gene lengths: ', std)
-	mn= stats.tmean(x_array)
-	print("mean of gene lengths: ", mn)
-	x= mn-z*std
-	y= mn+z*std
-	if x < 0:
-		print('z*stdev is greater than mean. Trying stdev*mean only.')
-		x=mn-std
-		if x < 0:
-			print("stdev is greater than mean, try giving bp cutoff")
-			x='NA'
-	print("cutoff mean-/+z*std: ", x,y)
-	return x,y
-
-## remove duplicate genes
-def remove_dups(D,charlist):
-	list2 = []
-	res = dict()
-	for ch in charlist:
-		temp = []
-		list1=[]  
-		for key, val in D.items(): 
-			if key.startswith(ch):
-				if val[0] not in temp:  # get only unique sequences
-					temp.append(val[0]) # sequence list of unique sequences
-					list1.append(key) # gene list of unique sequences
-				else:
-					list2.append(key) # gene list of redundant sequences
-# remove partial dups and get longest sequence
-		for key in list1: # for gene in unique sequences
-			val= D[key] # get sequence
-			part_dup=[]
-			for t in temp: # for seq in sequence list
-				if val[0] in t: # if gene seq is in seq
-				#print(val[0],t)
-					part_dup.append(t) # append as partial duplicate to duplicate seq list
-				else:
-					if val[0] not in part_dup:
-						part_dup.append(val[0]) # include gene sequence here
-		# Longest String in list 
-		# using max() + key 
-			string = max(part_dup, key = len) # find the longest sequence from duplicate seq list
-			if string == val[0]: # if this longest seq is your gene, keep
-				res[key]=val
-			else: # else do not add to result, add to remove list
-				list2.append(key)
-			
-	return res, list2
-## 
-## filter fasta and write output
-def writeout(fasta_D, x, y, bp, SAVE, D2, charlist, filename):
-	output= open(SAVE,"w")
-	print("number of genes in fasta:", len(fasta_D))
-	fasta_D, list2= remove_dups(fasta_D, charlist)
-	print("number of genes in fasta after dups removed:", len(fasta_D))
-	print("duplicate/ partial duplicate genes removed", list2)
-	D2[filename]={}
-	for gene in fasta_D:
-		dataall=fasta_D[gene]
-		seq= dataall[0]
-		length= dataall[1]
-		if bp == 'stddev':
-			if x != 'NA':
-				if int(length) < float(x):
-					print(gene, " removed because too short, less than ", x)
-				elif int(length) > float(y):
-					print(gene, " removed because too long, more than ", y)
-				else:
-					output.write('>%s\n%s\n' % (gene, seq))
-					for ch in charlist:
-						if gene.startswith(ch):
-							if ch not in D2[filename]:
-								D2[filename][ch]=[gene]
-							else:
-								D2[filename][ch].append(gene)
-			else:
-				if int(length) > float(y):
-					print(gene, " removed because too long, more than ", y)
-				else:
-					output.write('>%s\n%s\n' % (gene, seq))
-					for ch in charlist:
-						if gene.startswith(ch):
-							if ch not in D2[filename]:
-								D2[filename][ch]=[gene]
-							else:
-								D2[filename][ch].append(gene)
-		else:
-			if int(length) < float(bp):
-				print(gene, " removed because too short, less than ", bp)
-			else:
-				output.write('>%s\n%s\n' % (gene, seq))
-				for ch in charlist:
-						if gene.startswith(ch):
-							if ch not in D2[filename]:
-								D2[filename][ch]=[gene]
-							else:
-								D2[filename][ch].append(gene)
-	output.close()
-	return D2
+FALLBACK_TAG = " [fallback]"
 
 
-## get input fastas
-
-D2={}
-charlist=[]
-if startdir != "none" and fa_file=="none":
-	for file in os.listdir(startdir):
-		fasta_D={}
-		if file.endswith(".fa"):
-			fa_file= str(startdir)+"/"+str(file)
-			print(str(file))
-			SAVE= str(file)+"_filter.fa"
-			fasta_D,charlist = read_fasta(fa_file, fasta_D, charlist)
-			if STDEV != '':
-				x,y= get_std(fasta_D,STDEV)
-			else:
-				x,y= get_std(fasta_D,3)
-			D2= writeout(fasta_D, x, y, bp, SAVE, D2, charlist, str(file))
-		elif file.endswith(".fasta"):
-			fa_file= str(startdir)+"/"+str(file)
-			print(str(file))
-			SAVE= str(file)+"_filter.fa"
-			fasta_D,charlist = read_fasta(fa_file, fasta_D, charlist)
-			if STDEV != '':
-				x,y= get_std(fasta_D,STDEV)
-			else:
-				x,y= get_std(fasta_D,3)
-			D2= writeout(fasta_D, x, y, bp, SAVE, D2, charlist, str(file))
-
-else:
-	fasta_D={}
-	fasta_D,charlist = read_fasta(fa_file, fasta_D, charlist)
-	if STDEV != '':
-			x,y= get_std(fasta_D,STDEV)
-	else:
-		x,y= get_std(fasta_D,3)
-	D2= writeout(fasta_D, x, y, bp, SAVE, D2, charlist, str(fa_file))
-
-# write out gene count per species
-print(D2)
-out= open("filtered_count_matrix.txt","w")
-charstr="\t".join(charlist)
-out.write("file\t%s\n" % charstr)
-for f, f_info in D2.items():
-	print(f)
-	out.write('%s\t' % f)
-	for ch in charlist:
-		if ch in f_info.keys():
-			genes= f_info[ch]
-			out.write('%i\t' % len(genes))
-		else:
-			out.write('%i\t' % 0)
-	out.write('\n')
-out.close()
-# for p_id, p_info in people.items():
-#     print("\nPerson ID:", p_id)
-#     
-#     for key in p_info:
-#         print(key + ':', p_info[key])
-
-stop = timeit.default_timer()
-print('Run time: %.2f min' % ((stop-start)/60))
+def usage(msg=None):
+    if msg:
+        print("ERROR:", msg, file=sys.stderr)
+    sys.exit(__doc__)
 
 
+def parse_args(argv):
+    opts = {"dir": None, "fasta": None, "bp": None, "stdv": 3.0, "save": None,
+            "species_map": None, "list_species": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "-list-species":
+            opts["list_species"] = True
+            i += 1
+            continue
+        if a not in ("-dir", "-fasta", "-bp", "-stdv", "-save", "-species-map"):
+            usage("unknown option %s" % a)
+        if i + 1 >= len(argv):
+            usage("%s needs a value" % a)
+        val = argv[i + 1]
+        if a == "-bp":
+            opts["bp"] = int(val)
+        elif a == "-stdv":
+            opts["stdv"] = float(val)
+        else:
+            opts[a.lstrip("-").replace("-", "_")] = val
+        i += 2
+    if bool(opts["dir"]) == bool(opts["fasta"]):
+        usage("give exactly one of -fasta or -dir")
+    if opts["save"] and opts["dir"]:
+        usage("-save only works with -fasta")
+    return opts
+
+
+def clean_id(gene):
+    """Remove characters from gene IDs that break Newick trees and downstream tools."""
+    gene = re.sub(r'["():,=]', "", gene.strip())
+    return re.sub(r"\s+", "_", gene)
+
+
+def load_species_map(path):
+    rules = []
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                sys.exit("%s:%d: expected '<regex><TAB><species>'" % (path, n))
+            rules.append((parts[0], parts[1].strip()))
+    return rules
+
+
+def species_of(gene, extra_rules):
+    """Return (species label, True if an explicit rule matched)."""
+    for pat, sp in extra_rules + SPECIES_PATTERNS:
+        if re.match(pat, gene):
+            return sp, True
+    for pat in (r"^([A-Za-z]+_[A-Za-z]+_v)",   # e.g. Hor_Vul_v, Allium_Sat_v
+                r"^([A-Za-z]+_[A-Za-z]+_)",    # e.g. CALSI_Maker
+                r"^([A-Za-z]+)",               # e.g. Joascv, STRANG
+                r"^([^\W_]+)"):                # anything else: leading alnum token
+        m = re.match(pat, gene)
+        if m:
+            return m.group(1), False
+    return "UNKNOWN", False
+
+
+def read_fasta(path):
+    """Return list of (gene ID, sequence). Gene ID is the header up to the first whitespace."""
+    recs, gene, seq = [], None, []
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith(">"):
+                if gene is not None:
+                    recs.append((gene, "".join(seq)))
+                header = line[1:].split()
+                gene, seq = clean_id(header[0] if header else ""), []
+            elif line:
+                seq.append(line)
+    if gene is not None:
+        recs.append((gene, "".join(seq)))
+    return recs
+
+
+def norm(seq):
+    return re.sub(r"\s", "", seq).upper().rstrip("*")
+
+
+def remove_dups(recs, extra_rules):
+    """Remove same-species duplicates.
+
+    Returns (kept records in input order, [(gene, species, reason, kept_gene)]).
+    """
+    removed, seen_ids, firsts = [], set(), []
+    by_species = defaultdict(list)
+    for gene, seq in recs:
+        sp = species_of(gene, extra_rules)[0]
+        if gene in seen_ids:
+            removed.append((gene, sp, "duplicate_id", gene))
+            continue
+        seen_ids.add(gene)
+        firsts.append((gene, seq))
+        by_species[sp].append((gene, norm(seq)))
+
+    keep_ids = set()
+    for sp, genes in by_species.items():
+        # longest first (stable, so ties keep input order): each sequence only
+        # needs comparing against the ones already kept
+        kept = []  # (gene, normalized seq)
+        for gene, n in sorted(genes, key=lambda g: -len(g[1])):
+            match = next(((k, kn) for k, kn in kept if n in kn), None)
+            if match is None:
+                kept.append((gene, n))
+                keep_ids.add(gene)
+            else:
+                reason = "identical_sequence" if n == match[1] else "partial_duplicate"
+                removed.append((gene, sp, reason, match[0]))
+    return [(g, s) for g, s in firsts if g in keep_ids], removed
+
+
+def length_cutoffs(recs, z):
+    """Cutoffs at mean -/+ z*stdev of sequence length. Lower cutoff is None if it would be negative."""
+    lengths = [len(s) for _, s in recs]
+    if len(lengths) < 2:
+        return None, None
+    sd = statistics.stdev(lengths)
+    mn = statistics.mean(lengths)
+    print("stdev of gene lengths: ", sd)
+    print("mean of gene lengths: ", mn)
+    lo, hi = mn - z * sd, mn + z * sd
+    if lo < 0:
+        print("z*stdev is greater than mean. Trying mean-stdev only.")
+        lo = mn - sd
+        if lo < 0:
+            print("stdev is greater than mean, try giving -bp cutoff")
+            lo = None
+    print("cutoff mean-/+z*std: ", lo, hi)
+    return lo, hi
+
+
+def filter_file(path, save, opts, extra_rules, report):
+    """Filter one fasta. Returns {species: number of genes kept}."""
+    recs = read_fasta(path)
+    print("number of genes in fasta:", len(recs))
+    # cutoffs are computed on all genes, before duplicates are removed
+    if opts["bp"] is None:
+        lo, hi = length_cutoffs(recs, opts["stdv"])
+    else:
+        lo, hi = opts["bp"], None
+
+    recs, removed = remove_dups(recs, extra_rules)
+    print("number of genes in fasta after dups removed:", len(recs))
+    for gene, sp, reason, kept in removed:
+        print("%s removed (%s of %s)" % (gene, reason, kept))
+        report.append((path, sp, gene, reason, kept))
+
+    counts = defaultdict(int)
+    with open(save, "w") as out:
+        for gene, seq in recs:
+            sp = species_of(gene, extra_rules)[0]
+            if lo is not None and len(seq) < lo:
+                print(gene, " removed because too short, less than ", lo)
+                report.append((path, sp, gene, "too_short", ""))
+            elif hi is not None and len(seq) > hi:
+                print(gene, " removed because too long, more than ", hi)
+                report.append((path, sp, gene, "too_long", ""))
+            else:
+                out.write(">%s\n%s\n" % (gene, seq))
+                counts[sp] += 1
+    return counts
+
+
+def list_species(files, extra_rules):
+    groups = defaultdict(list)
+    for path in files:
+        for gene, _ in read_fasta(path):
+            sp, explicit = species_of(gene, extra_rules)
+            groups[sp + ("" if explicit else FALLBACK_TAG)].append(gene)
+    print("species\tn_seqs\texample_ids")
+    for sp in sorted(groups, key=str.lower):
+        print("%s\t%d\t%s" % (sp, len(groups[sp]), ", ".join(groups[sp][:3])))
+    n_fb = sum(len(v) for k, v in groups.items() if k.endswith(FALLBACK_TAG))
+    if n_fb:
+        print("\n%d gene IDs matched only a generic fallback rule%s; add rules with "
+              "-species-map if the grouping is wrong." % (n_fb, FALLBACK_TAG), file=sys.stderr)
+
+
+def main(argv):
+    start = time.time()
+    opts = parse_args(argv)
+    extra_rules = load_species_map(opts["species_map"]) if opts["species_map"] else []
+
+    if opts["dir"]:
+        files = [os.path.join(opts["dir"], f) for f in sorted(os.listdir(opts["dir"]))
+                 if f.endswith((".fa", ".fasta"))]
+    else:
+        files = [opts["fasta"]]
+
+    if opts["list_species"]:
+        list_species(files, extra_rules)
+        return
+
+    report = []
+    all_counts = {}  # file name -> {species: count}
+    for path in files:
+        name = os.path.basename(path)
+        print(name)
+        save = opts["save"] or name + "_filter.fa"
+        all_counts[name] = filter_file(path, save, opts, extra_rules, report)
+
+    # gene count per species for each file
+    species = sorted({sp for c in all_counts.values() for sp in c}, key=str.lower)
+    with open("filtered_count_matrix.txt", "w") as out:
+        out.write("file\t%s\n" % "\t".join(species))
+        for name, c in all_counts.items():
+            out.write("%s\t%s\n" % (name, "\t".join(str(c.get(sp, 0)) for sp in species)))
+
+    with open("filter_report.tsv", "w") as out:
+        out.write("file\tspecies\tremoved_id\treason\tkept_id\n")
+        for row in report:
+            out.write("\t".join(row) + "\n")
+
+    print("Run time: %.2f min" % ((time.time() - start) / 60))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

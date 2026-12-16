@@ -112,17 +112,40 @@ Methods for building gene trees
    
    d. Filter your fasta file to get rid of duplicates, partial duplicates, or genes of spurious length.
 
-   1. Run filter fasta- this script removes duplicate genes and genes shorter than 3x standard deviation from the mean- or a given length (input from the user)
+   1. Run filter fasta- this script removes, within each species: repeated gene IDs, identical sequences, and partial duplicates (a sequence contained in a longer one; the longest is kept). It then removes genes shorter or longer than 3x standard deviation from the mean length- or shorter than a given length (input from the user). Gene IDs are cleaned of characters that break trees (" : ( ) , =). Only needs python3, no extra packages.
    
             python filter_fasta.py -fasta <fasta file> 
             
-            other options: -dir <directory of fasta files> -bp <genes you want to remove that are shorter than this length- an interger> -stdv <number of standard deviations for cutoff- both length over and under> -save <output file name>
+            other options: -dir <directory of fasta files> -bp <genes you want to remove that are shorter than this length- an integer> -stdv <number of standard deviations for cutoff- both length over and under> -save <output file name>
             
-     if you run on a directory, filter_fasta.py looks for files that end in .fa or .fasta. Script will also ouput a "filtered_count_matrix.txt" that gives the post-filtered gene count of each species for each fasta file.
+     if you run on a directory, filter_fasta.py looks for files that end in .fa or .fasta.
      
             python filter_fasta.py -dir <directory> -bp [or] -stdv
             
-  2. Rerun alignment and fasttree with new filtered fasta. Recheck tree in Dendroscope, compare to previous. If genes still stick out then check the alignment. Use Sequence Manipulation Suite (SMS) https://www.bioinformatics.org/sms2/ and the color align program to check your fasta file for weird genes.
+     Outputs (written to the current directory): <fasta>_filter.fa, "filtered_count_matrix.txt" (post-filtered gene count of each species for each fasta file), and "filter_report.tsv" (every removed gene and why).
+
+     Species is worked out from the gene ID prefix (e.g. Sobic. = Sorghum bicolor, AT1G = Arabidopsis thaliana; see SPECIES_PATTERNS in the script), so duplicates are only removed within a species. Check the grouping first with:
+     
+            python filter_fasta.py -dir <directory> -list-species
+            
+     IDs marked [fallback] matched no known prefix. If they are grouped wrong, give extra rules in a tab-separated file (<regex on gene ID><TAB><species name>, one per line):
+     
+            python filter_fasta.py -dir <directory> -species-map species_map.tsv
+            
+  2. OPTIONAL: Plot a heatmap of gene counts per species for each gene family (fasta file) from filtered_count_matrix.txt. The bar on the right shows the total genes in each family. Needs R with ComplexHeatmap (Bioconductor) and circlize:
+  
+            install.packages(c("BiocManager", "circlize"))
+            BiocManager::install("ComplexHeatmap")
+            
+     Run:
+     
+            Rscript ComplexHeatmap.R filtered_count_matrix.txt
+            
+     Output is filtered_count_matrix.txt_heatmap.pdf. You can edit the matrix first (remove, reorder or rename rows and columns); the heatmap keeps your order. To add a clade bar above the species, give a tab-separated annotation file whose header is the species names (as in the count matrix) and whose single row is the clade of each species:
+     
+            Rscript ComplexHeatmap.R filtered_count_matrix.txt clade_annotation.txt
+
+  3. Rerun alignment and fasttree with new filtered fasta. Recheck tree in Dendroscope, compare to previous. If genes still stick out then check the alignment. Use Sequence Manipulation Suite (SMS) https://www.bioinformatics.org/sms2/ and the color align program to check your fasta file for weird genes.
 
    For many fastas, you can rerun alignment in a loop:
    
@@ -132,7 +155,11 @@ Methods for building gene trees
 (needs alignment file)
 5. Finding the best evolutionary model using ModelTest (https://github.com/ddarriba/modeltest). The evolutionary model affects how your tree is built because it determines the rate in which nucleotides or amino acids are substituted, and the frequency in which they occur- thus affecting branch length, distances, and likelihood of a tree. The best evolutionary model can vary across enzyme families and is dependent on what taxa are included.
    
-  a. install modeltest using git
+  a. Install with conda (easiest). This puts modeltest-ng on your path, so you can skip steps b and c and run it as just modeltest-ng.
+   
+               conda install bioconda::modeltest-ng
+            
+  b. OR install from source using git
    
    i. clone modeltest repository
 
@@ -160,7 +187,7 @@ Methods for building gene trees
       
                brew install flex bison
             
-  b. build
+  c. build (only if installing from source)
    Need to install cmake if you don't have it: https://cmake.org/install/
       
    for mac download: cmake-3.20.0-macos-universal.tar.gz
@@ -183,15 +210,15 @@ Methods for building gene trees
             
    Result: Linking CXX executable. Modeltest-ng should be in bin folder within Github folder
      
-               /Users/Beth/Desktop/Github/modeltest/bin/modeltest-ng
+               <path to Github folder>/modeltest/bin/modeltest-ng
             
-  c. Run locally
+  d. Run locally
      
    To see input options: https://github.com/ddarriba/modeltest/wiki/Command-line
      
    Try on example data (this can be found within Github folder):
      
-               ./bin/modeltest−ng −i example−data/dna/tiny.fas -t ml
+               ./bin/modeltest-ng -i example-data/dna/tiny.fas -t ml
            
    On amino acid data: -i <alignment file> -d <indicates data type: aa= amino acid> -p <number of cpus to use> -t <type of tree to build for each model: ml= max. likelihood>
      
@@ -203,22 +230,6 @@ Methods for building gene trees
 
    Output will be best model type for your data. See raxml-ng command line in output.
       
-  d. Run on chtc
-      
-   Download modeltest_install.tar.gz from this Github repository. Note this install is only for CHTC!
-      
-   Set up run:
-      
-   Sub file:
-      
-            modeltest_loop.sub or modeltest1.sub
-
-   sh file:
-      
-            modeltest.sh or modeltest1.sh
-           
-   for each file, you will need to change the input files to reflect your alignment.                         
-
 ## RAXML-ng 
 (needs alignment file and model test result)  
 6. Setting up and running raxml-ng locally. See https://github.com/amkozlov/raxml-ng for complete instructions and options.
@@ -313,7 +324,7 @@ Methods for building gene trees
             # Tell HTCondor to run 1 instances of our job:
             queue 1
             
-  c. Set up the executable file. This file contains the RAxML-ng command. This can vary based on how you want to run your RAxML-ng job. 
+  d. Set up the executable file. This file contains the RAxML-ng command. This can vary based on how you want to run your RAxML-ng job. 
   
    1. Example raxml-ng sh file:
 
@@ -326,7 +337,7 @@ Methods for building gene trees
 
             Raxml-ng/bin/raxml-ng --msa <alignment_file> --model <model_type> --prefix <save_name> --msa-format fasta --threads $1 --seed <any random number> --tree pars{10},rand{10},<user_tree> --all --bs-metric fbp,tbe --bs-trees 200 --outgroup <gene1,..>
             
-   Here first part unpacks and activates raxml-ng program. Second part is commands for your raxml-ng run. --threads is $1 because it is an argument from the sub file (arguments = $(request_cpus)). This can also be changed to a number, but make sure it matches number of cpus requested in sub file. --tree indicates what stsrting trees to use: pars{10} = 10 parsimony trees to start; rand{10} = 10 random trees to start; user_tree: can also input a start tree. You can change numbers to increase/decrease start tree number. --model can be derived from ModelTest program above.
+   Here first part unpacks and activates raxml-ng program. Second part is commands for your raxml-ng run. --threads is $1 because it is an argument from the sub file (arguments = $(request_cpus)). This can also be changed to a number, but make sure it matches number of cpus requested in sub file. --tree indicates what starting trees to use: pars{10} = 10 parsimony trees to start; rand{10} = 10 random trees to start; user_tree: can also input a start tree. You can change numbers to increase/decrease start tree number. --model can be derived from ModelTest program above.
 
 ## Getting user trees in correct format for input into RAxML or RAxML-ng
 8. If you are using a user-defined input tree for RAxML: gene names have to match exactly, and trees cannot have extra leaves (genes) that are not in the alignment file.
@@ -354,62 +365,4 @@ Methods for building gene trees
          
          result: *genelist.txt_genes2remove.txt file
      
-     vi. Input genes2remove.txt and resolved gene tree file into R script: **prune_tree.R** to remove them. Note: names must be exactly the same.. even capitalisation in order to remove. Output is modified gene tree you can use as input to RAxML.
-
-## Standard RAxML (preferred method is RAXML-ng above)  
-9. Running old version of standard RAxML:   
-
-   a. Find latest RAxML download: https://github.com/stamatak/standard-RAxML
-   
-   b. If running on CHTC: make sub file as above but use standard-RAxML.tar.gz tarball
-   
-   c. example executable scripts:
-  
-    1. Example 1: Running RAxML on a protein alignment with specific outgroups:
-  
-           #!/bin/bash
-            tar -xzf standard-RAxML.tar.gz
-
-            standard-RAxML/raxmlHPC-PTHREADS -T $1 -n <tree file name> -f a -x <random 5 digit number> -p <random 5 digit number> -N 100 -m PROTGAMMAJTT -s <alignment file> -o <outgroup_gene1,outgroup_gene2>
-            
-    2. Example 2: Running RAxML on a cds alignment with outgroups:
-   
-           #!/bin/bash
-           tar -xzf standard-RAxML.tar.gz
-
-           standard-RAxML/raxmlHPC-PTHREADS -T $1 -n <tree file name> -f a -x <random 5 digit number> -p <random 5 digit number> -N 100 -m GTRGAMMA -s <alignment file> -o <outgroup_gene1,outgroup_gene2>
-           
-    3. Example 3: Running RAxML with guide tree:
-   
-            #!/bin/bash
-            tar -xzf standard-RAxML.tar.gz
-            tar -xzf data.tar.gz
-
-            standard-RAxML/raxmlHPC-PTHREADS -T $1 -n <tree file name> -f t -p <random 5 digit number> -N 100 -m PROTGAMMAJTT -s <alignment file> -t <guide tree>
-            
-      After this runs, you get 100 separate trees. Trees need to combined to form a consensus tree. The next steps can all be done on your computer.
-      First concatenate all output trees into one file:
-      
-            cat RAxML_output_tree* > all_trees_file
-            
-      Next use RAxML to combine the all_trees_file:
-      
-            standard-RAxML/raxmlHPC-PTHREADS -n <consensus tree file name> -J MRE -m PROTGAMMAJTT -z <all_trees_file> -T 2 -N 100 
-            
-      Re-evaluate consensus tree to get branch lengths:
-      
-            standard-RAxML/raxmlHPC-PTHREADS -T 2 -n <output file name> -f e -m PROTGAMMAJTT -s <alignment file> -t <ConsensusTree>
-            
-      Add back in bootstrap values:
-      
-            standard-RAxML/raxmlHPC-PTHREADS -T 2 -n <output file name> -f b -m PROTGAMMAJTT -t <evaluated ConsensusTree> -z <all_trees_file>
-      
-            
-            
-
-   
-      
-           
-           
-
-  
+    iv. Input genes2remove.txt and resolved gene tree file into R script: **prune_tree.R** to remove them. Note: names must be exactly the same.. even capitalisation in order to remove. Output is modified gene tree you can use as input to RAxML.

@@ -1,53 +1,67 @@
-if (!requireNamespace("BiocManager", quietly = TRUE))
-  install.packages("BiocManager")
-BiocManager::install(version = "3.11")
-BiocManager::install(c("ComplexHeatmap"))
+# Heatmap of gene counts per species for each gene family, from the
+# filtered_count_matrix.txt written by filter_fasta.py.
+#
+# Usage:
+#   Rscript ComplexHeatmap.R <count matrix> [clade annotation file]
+#
+# Count matrix: tab-separated, header = species, column 1 = fasta file (gene family),
+#   values = gene counts. This is the format of filtered_count_matrix.txt. You can
+#   edit it first (remove rows/columns, reorder, rename) - the heatmap keeps your order.
+# Clade annotation (optional): tab-separated, header = species names (same as the
+#   count matrix), one row giving the clade of each species. Adds a clade bar on top.
+#
+# Output: <count matrix>_heatmap.pdf
+#
+# Needs: ComplexHeatmap (Bioconductor) and circlize. To install:
+#   install.packages(c("BiocManager", "circlize"))
+#   BiocManager::install("ComplexHeatmap")
 
-library(ComplexHeatmap)
-library(circlize)
-library(colorspace)
-library(GetoptLong)
-library("reshape2")
-setwd() #choose working directory
+suppressPackageStartupMessages({
+  library(ComplexHeatmap)
+  library(circlize)
+})
 
-#Read in data- takes a matrix file (column 1 = genes, header = treatment, values are numbers.. like logFC or 1,0)
-nc ="phenylpropanoid_genes3.2_monocot_Mar05_filtered_count_matrix_mod_noTFs_FNSII-C5H_newCHI_CHIL_pal-ptal.txt"
-##read in matrix file
-fcq1 <- read.table(nc, header=T, sep='\t', na.strings=c(""," ","NA"),row.names=1)
-## Read in file to annotate classes (optional)
-df2 <- read.table("annotation.txt", header=T, sep='\t')
+args <- commandArgs(trailingOnly = TRUE)
+if (length(args) < 1) {
+  stop("Usage: Rscript ComplexHeatmap.R <count matrix> [clade annotation file]")
+}
+nc <- args[1]
 
-## get total counts for bar plot
-df1 <- fcq1[,1,drop=FALSE]
-## subset to get only counts
-fcq2<- fcq1[,2:35]
+counts <- read.table(nc, header = TRUE, sep = "\t", row.names = 1, check.names = FALSE,
+                     na.strings = c("", " ", "NA"), comment.char = "")
+mat <- as.matrix(counts)
+mat[is.na(mat)] <- 0
+rownames(mat) <- sub("\\.(fa|fasta)$", "", rownames(mat))  # gene family names
 
-## Make matrix and add back in rownames
-mat <- as.matrix(sapply(fcq2, as.numeric, rownames=TRUE))  
-y <- rownames(fcq2)
-y
-rownames(mat) <- y
-# check matrix vs table- should be the same
-print(fcq2[1,1])
-print(mat[1,1])
+# bar plot of total genes per family
+ha_barplot <- rowAnnotation(count = anno_barplot(rowSums(mat), baseline = 0,
+                                                 gp = gpar(fill = "cyan")))
 
-# Make annotations for heatmap
-# if species clade is available
-column_ha = HeatmapAnnotation(clade = unlist(df2[1,]))
-# bar plot with count totals
-ha_barplot= rowAnnotation(count = anno_barplot(as.numeric(df1[,1]), baseline = 0, gp = gpar(fill = "cyan"))) #right_annotation
+# optional clade bar on top
+column_ha <- NULL
+if (length(args) >= 2) {
+  ann <- read.table(args[2], header = TRUE, sep = "\t", check.names = FALSE)
+  missing <- setdiff(colnames(mat), colnames(ann))
+  if (length(missing) > 0) {
+    stop("Species missing from annotation file: ", paste(missing, collapse = ", "))
+  }
+  column_ha <- HeatmapAnnotation(clade = unlist(ann[1, colnames(mat)]))
+}
 
-# Draw heatmap with gene counts
-hm<- Heatmap(mat, name= "gene count", column_title = "Species", 
-             row_title = "enzyme family", column_title_side = "bottom", col = colorRamp2(c(0,30), c("white","darkred")),
-             cluster_columns = F, cluster_rows= F, show_row_dend = F, column_names_gp = gpar(fontsize = 8), show_column_names = T, 
-             show_row_names = T, row_names_gp = gpar(fontsize = 8), right_annotation = ha_barplot, #top_annotation = #column_ha, 
-             cell_fun = function(j, i, x, y, width, height, fill) {
-               grid.text(sprintf("%.0f", mat[i, j]), x, y, gp = gpar(fontsize = 6))})
-hm
+hm <- Heatmap(mat, name = "gene count", column_title = "Species",
+              row_title = "gene family", column_title_side = "bottom",
+              col = colorRamp2(c(0, max(1, max(mat))), c("white", "darkred")),
+              cluster_columns = FALSE, cluster_rows = FALSE,
+              show_column_names = TRUE, column_names_gp = gpar(fontsize = 8),
+              show_row_names = TRUE, row_names_gp = gpar(fontsize = 8),
+              right_annotation = ha_barplot, top_annotation = column_ha,
+              cell_fun = function(j, i, x, y, width, height, fill) {
+                grid.text(sprintf("%.0f", mat[i, j]), x, y, gp = gpar(fontsize = 6))
+              })
 
-# Make a pdf
-nb=paste(c(basename(nc),"_heatmap.pdf"),collapse='')
-pdf(file = nb, width= 8.5 , height= 8.5)
-hm
-dev.off()
+# page grows with the number of species/families
+out <- paste0(basename(nc), "_heatmap.pdf")
+pdf(file = out, width = max(8.5, 3 + 0.2 * ncol(mat)), height = max(8.5, 3 + 0.2 * nrow(mat)))
+draw(hm)
+invisible(dev.off())
+cat("Wrote", out, "\n")
